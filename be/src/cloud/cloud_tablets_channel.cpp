@@ -23,8 +23,10 @@
 #include "cloud/cloud_meta_mgr.h"
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/config.h"
+#include "load/channel/eos_completion.h"
 #include "load/channel/tablets_channel.h"
 #include "load/delta_writer/delta_writer.h"
+#include "util/defer_op.h"
 
 namespace doris {
 #include "common/compile_check_begin.h"
@@ -133,14 +135,19 @@ Status CloudTabletsChannel::_init_writers_by_partition_ids(
 Status CloudTabletsChannel::close(LoadChannel* parent, const PTabletWriterAddBlockRequest& req,
                                   PTabletWriterAddBlockResult* res, bool* finished) {
     // FIXME(plat1ko): Too many duplicate code with `TabletsChannel`
-    std::lock_guard l(_lock);
+    std::unique_lock l(_lock);
     if (_state == kFinished) {
+        // May be mid-commit from the final sender (see below); wait for the real
+        // result instead of returning the pre-commit default status.
+        _final_close_cv.wait(l, [this] { return !_final_close_in_progress; });
         return _close_status;
     }
 
     auto sender_id = req.sender_id();
     if (_closed_senders.Get(sender_id)) {
-        // Double close from one sender, just return OK
+        // Double close from one sender. If this is a retry landing while the final
+        // sender's commit is still running, wait for it instead of returning early.
+        _final_close_cv.wait(l, [this] { return !_final_close_in_progress; });
         *finished = (_num_remaining_senders == 0);
         return _close_status;
     }
@@ -164,6 +171,14 @@ Status CloudTabletsChannel::close(LoadChannel* parent, const PTabletWriterAddBlo
     auto* tablet_errors = res->mutable_tablet_errors();
     auto* tablet_vec = res->mutable_tablet_vec();
     _state = kFinished;
+    _final_close_in_progress = true;
+    l.unlock();
+    _eos_completion->complete(Status::OK());
+    l.lock();
+    DEFER({
+        _final_close_in_progress = false;
+        _final_close_cv.notify_all();
+    });
 
     // All senders are closed
     // 1. close all delta writers. under _lock.

@@ -20,6 +20,7 @@
 #include <glog/logging.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <ostream>
@@ -81,6 +82,7 @@ class BaseDeltaWriter;
 class MemTableWriter;
 class OlapTableSchemaParam;
 class LoadChannel;
+class EosCompletion;
 struct WriteRequest;
 
 // Write channel for a particular (load, index).
@@ -121,6 +123,8 @@ public:
     bool is_incremental_channel() const { return _open_by_incremental; }
 
     bool is_finished() const { return _state == kFinished; }
+
+    const std::shared_ptr<EosCompletion>& eos_completion() const { return _eos_completion; }
 
 protected:
     Status _init_adaptive_random_bucket_state(const PTabletWriterOpenRequest& request);
@@ -182,6 +186,17 @@ protected:
     // status to return when operate on an already closed/cancelled channel
     // currently it's OK.
     Status _close_status;
+
+    // Barrier released once every sender has reached EOS (not once the final
+    // flush/commit completes). Lets a two-stage close defer early senders' RPCs
+    // without occupying an RPC worker thread while they wait.
+    std::shared_ptr<EosCompletion> _eos_completion;
+    // True while the final sender's close() is running the actual flush/commit,
+    // i.e. between clearing _eos_completion and _state settling. A retry from an
+    // already-closed sender must wait on _final_close_cv instead of reading
+    // _close_status before it has been finalized.
+    bool _final_close_in_progress = false;
+    std::condition_variable _final_close_cv;
 
     // tablet_id -> TabletChannel. it will only be changed in open() or inc_open()
     std::unordered_map<int64_t, std::unique_ptr<BaseDeltaWriter>> _tablet_writers;

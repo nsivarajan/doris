@@ -39,6 +39,7 @@ class PTabletWriterAddBlockRequest;
 class PTabletWriterAddBlockResult;
 class OpenPartitionRequest;
 class BaseTabletsChannel;
+class EosCompletion;
 
 // A LoadChannel manages tablets channels for all indexes
 // corresponding to a certain load job
@@ -52,8 +53,12 @@ public:
     Status open(const PTabletWriterOpenRequest& request);
 
     // this batch must belong to a index in one transaction
+    // On return, *eos_completion is set only for a hang_wait EOS request; the caller
+    // must register a waiter on it and defer the RPC's own completion to that waiter
+    // instead of blocking a worker thread on it.
     Status add_batch(const PTabletWriterAddBlockRequest& request,
-                     PTabletWriterAddBlockResult* response);
+                     PTabletWriterAddBlockResult* response,
+                     std::shared_ptr<EosCompletion>* eos_completion);
 
     // return true if this load channel has been opened and all tablets channels are closed then.
     bool is_finished();

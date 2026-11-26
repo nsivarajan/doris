@@ -41,6 +41,7 @@
 #include "common/metrics/doris_metrics.h"
 #include "common/metrics/metrics.h"
 #include "core/block/block.h"
+#include "load/channel/eos_completion.h"
 #include "load/channel/load_channel.h"
 #include "load/delta_writer/delta_writer.h"
 #include "storage/storage_engine.h"
@@ -64,6 +65,7 @@ BaseTabletsChannel::BaseTabletsChannel(const TabletsChannelKey& key, const Uniqu
           _state(kInitialized),
           _load_id(load_id),
           _closed_senders(64),
+          _eos_completion(std::make_shared<EosCompletion>()),
           _is_high_priority(is_high_priority) {
     static std::once_flag once_flag;
     if (profile != nullptr) {
@@ -304,12 +306,17 @@ Status TabletsChannel::close(LoadChannel* parent, const PTabletWriterAddBlockReq
     int64_t backend_id = req.backend_id();
     const auto& partition_ids = req.partition_ids();
     auto* tablet_errors = res->mutable_tablet_errors();
-    std::lock_guard<std::mutex> l(_lock);
+    std::unique_lock<std::mutex> l(_lock);
     if (_state == kFinished) {
+        // May be mid-commit from the final sender (see below); wait for the real
+        // result instead of returning the pre-commit default status.
+        _final_close_cv.wait(l, [this] { return !_final_close_in_progress; });
         return _close_status;
     }
     if (_closed_senders.Get(sender_id)) {
-        // Double close from one sender, just return OK
+        // Double close from one sender. If this is a retry landing while the final
+        // sender's commit is still running, wait for it instead of returning early.
+        _final_close_cv.wait(l, [this] { return !_final_close_in_progress; });
         *finished = (_num_remaining_senders == 0);
         return _close_status;
     }
@@ -331,6 +338,14 @@ Status TabletsChannel::close(LoadChannel* parent, const PTabletWriterAddBlockReq
     }
 
     _state = kFinished;
+    _final_close_in_progress = true;
+    l.unlock();
+    _eos_completion->complete(Status::OK());
+    l.lock();
+    DEFER({
+        _final_close_in_progress = false;
+        _final_close_cv.notify_all();
+    });
     // All senders are closed
     // 1. close all delta writers
     std::set<DeltaWriter*> need_wait_writers;
@@ -575,7 +590,7 @@ Status BaseTabletsChannel::_open_all_writers(const PTabletWriterOpenRequest& req
 }
 
 Status BaseTabletsChannel::cancel() {
-    std::lock_guard<std::mutex> l(_lock);
+    std::unique_lock<std::mutex> l(_lock);
     if (_state == kFinished) {
         return _close_status;
     }
@@ -583,6 +598,9 @@ Status BaseTabletsChannel::cancel() {
         static_cast<void>(it.second->cancel());
     }
     _state = kFinished;
+    l.unlock();
+    _eos_completion->complete(Status::Cancelled("tablets channel cancelled"));
+    l.lock();
 
     return Status::OK();
 }
