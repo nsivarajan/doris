@@ -147,6 +147,11 @@ public class OSSObjStorage implements ObjStorage<OSS> {
         return new OSSClientBuilder().build(endpoint, provider);
     }
 
+    private static final String IMDS_TOKEN_URL = "http://100.100.100.200/latest/api/token";
+    private static final String IMDS_TOKEN_HEADER = "X-aliyun-ecs-metadata-token";
+    private static final String IMDS_TOKEN_TTL_HEADER = "X-aliyun-ecs-metadata-token-ttl-seconds";
+    private static final String IMDS_TOKEN_TTL_SECONDS = "21600"; // 6h, matches EcsRamRoleProvider.cpp
+
     /**
      * Fetches ECS instance credentials via 100.100.100.200 then calls Alibaba STS AssumeRole.
      * Mirrors the C++ OSSSTSCredentialProvider implementation.
@@ -154,8 +159,9 @@ public class OSSObjStorage implements ObjStorage<OSS> {
     private Triple<String, String, String> resolveEcsRoleThenAssumeRole(
             String roleArn, String externalId, String region) {
         try {
-            String roleName = fetchEcsRoleName();
-            String[] ecsCredentials = fetchEcsCredentials(roleName);
+            String token = fetchMetadataToken();
+            String roleName = fetchEcsRoleName(token);
+            String[] ecsCredentials = fetchEcsCredentials(roleName, token);
             return callStsAssumeRole(
                     ecsCredentials[0], ecsCredentials[1], ecsCredentials[2],
                     roleArn, externalId, region);
@@ -166,9 +172,36 @@ public class OSSObjStorage implements ObjStorage<OSS> {
         }
     }
 
-    private String fetchEcsRoleName() throws Exception {
+    /**
+     * Fetches an IMDSv2 session token via PUT /latest/api/token. Required when the
+     * instance enforces http_tokens=required; a plain v1-style GET is rejected with 403
+     * in that mode. Returns null (not thrown) on any failure so callers fall back to the
+     * token-less v1 GET, matching EcsRamRoleProvider.cpp's behavior for instances that
+     * still allow IMDSv1.
+     */
+    private String fetchMetadataToken() {
+        try {
+            HttpURLConnection conn = (HttpURLConnection) new URL(IMDS_TOKEN_URL).openConnection();
+            conn.setConnectTimeout(1000);
+            conn.setReadTimeout(1000);
+            conn.setRequestMethod("PUT");
+            conn.setRequestProperty(IMDS_TOKEN_TTL_HEADER, IMDS_TOKEN_TTL_SECONDS);
+            int status = conn.getResponseCode();
+            if (status != 200) {
+                return null;
+            }
+            try (InputStream is = conn.getInputStream();
+                    BufferedReader reader = new BufferedReader(new InputStreamReader(is))) {
+                return reader.readLine();
+            }
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private String fetchEcsRoleName(String token) throws Exception {
         String response = httpGet(
-                "http://100.100.100.200/latest/meta-data/ram/security-credentials/", 5000);
+                "http://100.100.100.200/latest/meta-data/ram/security-credentials/", 5000, token);
         String roleName = response.trim();
         int newline = roleName.indexOf('\n');
         if (newline > 0) {
@@ -180,16 +213,16 @@ public class OSSObjStorage implements ObjStorage<OSS> {
         return roleName;
     }
 
-    private String[] fetchEcsCredentials(String roleName) throws Exception {
+    private String[] fetchEcsCredentials(String roleName, String token) throws Exception {
         String json = httpGet(
-                "http://100.100.100.200/latest/meta-data/ram/security-credentials/" + roleName, 5000);
+                "http://100.100.100.200/latest/meta-data/ram/security-credentials/" + roleName, 5000, token);
         String ak = parseJsonField(json, "AccessKeyId");
         String sk = parseJsonField(json, "AccessKeySecret");
-        String token = parseJsonField(json, "SecurityToken");
-        if (StringUtils.isAnyBlank(ak, sk, token)) {
+        String securityToken = parseJsonField(json, "SecurityToken");
+        if (StringUtils.isAnyBlank(ak, sk, securityToken)) {
             throw new RuntimeException("ECS metadata returned empty credentials for role: " + roleName);
         }
-        return new String[]{ak, sk, token};
+        return new String[]{ak, sk, securityToken};
     }
 
     private Triple<String, String, String> callStsAssumeRole(
@@ -215,11 +248,14 @@ public class OSSObjStorage implements ObjStorage<OSS> {
         return Triple.of(creds.getAccessKeyId(), creds.getAccessKeySecret(), creds.getSecurityToken());
     }
 
-    private String httpGet(String urlStr, int timeoutMs) throws Exception {
+    private String httpGet(String urlStr, int timeoutMs, String token) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
         conn.setConnectTimeout(timeoutMs);
         conn.setReadTimeout(timeoutMs);
         conn.setRequestMethod("GET");
+        if (StringUtils.isNotBlank(token)) {
+            conn.setRequestProperty(IMDS_TOKEN_HEADER, token);
+        }
         int status = conn.getResponseCode();
         if (status != 200) {
             throw new RuntimeException("HTTP GET " + urlStr + " returned status " + status);
