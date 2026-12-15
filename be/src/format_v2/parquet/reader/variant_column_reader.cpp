@@ -221,12 +221,15 @@ void append_typed_scalar(const ParquetColumnSchema& schema, const IColumn& colum
         return;
     }
     case TYPE_DATETIMEV2: {
-        if (schema.type_descriptor.time_unit == ParquetTimeUnit::NANOS) {
-            // Native DATETIMEV2 is microsecond based. Reject before returning a silently truncated
-            // value; a raw INT64 nanos decoder can be added independently.
-            throw Exception(ErrorCode::NOT_IMPLEMENTED_ERROR,
-                            "Parquet Variant TIMESTAMP(NANOS) is not supported");
-        }
+        // Invariant, not input validation: unzoned NANOS resolves to TYPE_TIMESTAMP_NS (handled by
+        // the default case below), zoned NANOS is rejected when the schema is opened (see
+        // validate_variant_layout()), and the projection-time retype to DATETIMEV2/TIMESTAMPTZ
+        // (apply_projection_timestamp_semantics() in parquet_reader.cpp) needs a
+        // timestamp_is_adjusted_to_utc value that a Variant leaf never carries. Native DATETIMEV2
+        // is microsecond based, so fail loudly rather than return a silently truncated value if
+        // that is ever broken.
+        DORIS_CHECK(schema.type_descriptor.time_unit != ParquetTimeUnit::NANOS)
+                << "NANOS unit on a microsecond-based Parquet Variant DATETIMEV2 column";
         const auto& value = assert_cast<const ColumnDateTimeV2&>(column).get_data()[row];
         builder.add_timestamp_micros(
                 variant_timestamp_micros(value, row, "Parquet Variant TIMESTAMP"),
@@ -234,10 +237,9 @@ void append_typed_scalar(const ParquetColumnSchema& schema, const IColumn& colum
         return;
     }
     case TYPE_TIMESTAMPTZ: {
-        if (schema.type_descriptor.time_unit == ParquetTimeUnit::NANOS) {
-            throw Exception(ErrorCode::NOT_IMPLEMENTED_ERROR,
-                            "Parquet Variant TIMESTAMP(NANOS) is not supported");
-        }
+        // Same invariant as TYPE_DATETIMEV2 above: native TIMESTAMPTZ is microsecond based.
+        DORIS_CHECK(schema.type_descriptor.time_unit != ParquetTimeUnit::NANOS)
+                << "NANOS unit on a microsecond-based Parquet Variant TIMESTAMPTZ column";
         const auto& value = assert_cast<const ColumnTimeStampTz&>(column).get_data()[row];
         builder.add_timestamp_micros(
                 variant_timestamp_micros(value, row, "Parquet Variant TIMESTAMP"), true);

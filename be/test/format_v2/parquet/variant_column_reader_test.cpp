@@ -46,9 +46,11 @@
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_time.h"
+#include "core/data_type/data_type_timestamp_ns.h"
 #include "core/data_type/data_type_timestamptz.h"
 #include "core/data_type/data_type_uuid.h"
 #include "core/data_type/data_type_variant_v2.h"
+#include "core/value/timestamp_ns_value.h"
 #include "core/value/timestamptz_value.h"
 #include "core/value/uuid_value.h"
 #include "core/value/variant/variant_batch_builder.h"
@@ -1591,6 +1593,32 @@ TEST(VariantColumnReaderTest, ReconstructsShreddedPrimitiveTypeMatrix) {
                    EXPECT_EQ(values.get_value_ref(0).get_timestamp_micros(), 2345678);
                });
     }
+    // Unzoned TIMESTAMP(NANOS) typed_value leaf. The schema test pins that the Parquet resolver
+    // produces TYPE_TIMESTAMP_NS for it; here the decoded column round-trips through
+    // with_variant_typed_scalar<TYPE_TIMESTAMP_NS>(), which always encodes utc_adjusted=false, so
+    // it is read back with get_timestamp_ntz_nanos(). The values cover what a microsecond type
+    // cannot: a sub-microsecond remainder, a pre-epoch value whose truncation direction matters
+    // (-1'500'000'001 ns is -1.500000001 s), the epoch, a NULL typed_value, and both INT64 limits.
+    {
+        constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+        constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+        decode(shredded_primitive_schema(std::make_shared<DataTypeTimeStampNs>()),
+               nullable_fixed<ColumnTimeStampNs, TimeStampNsValue>(
+                       {TimeStampNsValue(1'234'567'891'234'567'891LL),
+                        TimeStampNsValue(-1'500'000'001LL), TimeStampNsValue(0),
+                        TimeStampNsValue(0), TimeStampNsValue(kMin), TimeStampNsValue(kMax)},
+                       {0, 0, 0, 1, 0, 0}),
+               [&](const auto& values) {
+                   EXPECT_EQ(values.get_value_ref(0).get_timestamp_ntz_nanos(),
+                             1'234'567'891'234'567'891LL);
+                   EXPECT_EQ(values.get_value_ref(1).get_timestamp_ntz_nanos(), -1'500'000'001LL);
+                   EXPECT_EQ(values.get_value_ref(2).get_timestamp_ntz_nanos(), 0);
+                   // typed_value and value are both absent at the root: Variant null.
+                   EXPECT_TRUE(values.get_value_ref(3).is_null());
+                   EXPECT_EQ(values.get_value_ref(4).get_timestamp_ntz_nanos(), kMin);
+                   EXPECT_EQ(values.get_value_ref(5).get_timestamp_ntz_nanos(), kMax);
+               });
+    }
 
     auto verify_bytes = [&](bool string_annotation, bool uuid) {
         const std::array<uint8_t, 16> bytes {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
@@ -1625,6 +1653,105 @@ TEST(VariantColumnReaderTest, ReconstructsShreddedPrimitiveTypeMatrix) {
            nullable_fixed<ColumnUUID, UUIDValueType>(
                    {UUIDValue::from_big_endian(uuid_bytes.data())}, {0}),
            [&](const auto& values) { EXPECT_EQ(values.get_value_ref(0).get_uuid(), uuid_bytes); });
+}
+
+TEST(VariantColumnReaderTest, ShreddedTimestampNsFallsBackToResidualValueWhenTypedIsNull) {
+    const std::array<char, 2> int_seven {
+            static_cast<char>(static_cast<uint8_t>(VariantPrimitiveId::INT8)
+                              << VARIANT_VALUE_HEADER_SHIFT),
+            7};
+    const std::array<char, 1> ignored {0};
+    const StringRef metadata(VARIANT_EMPTY_METADATA.data(), VARIANT_EMPTY_METADATA.size());
+    const auto schema = shredded_primitive_schema(std::make_shared<DataTypeTimeStampNs>());
+
+    // Row 0 is typed (value absent); row 1 does not fit the typed column, so the writer kept it in
+    // `value` and left typed_value NULL.
+    MutableColumns fields;
+    fields.push_back(nullable_strings({metadata, metadata}, {0, 0}));
+    fields.push_back(
+            nullable_strings({{ignored.data(), 0}, {int_seven.data(), int_seven.size()}}, {1, 0}));
+    fields.push_back(nullable_fixed<ColumnTimeStampNs, TimeStampNsValue>(
+            {TimeStampNsValue(-1), TimeStampNsValue(0)}, {0, 1}));
+    auto output = make_nullable(std::make_shared<DataTypeVariantV2>())->create_column();
+    const Status status =
+            materialize_variant_rows(schema, root_wrapper(std::move(fields), {0, 0}), output);
+    ASSERT_TRUE(status.ok()) << status;
+    const auto& variants = assert_cast<const ColumnVariantV2&>(
+            assert_cast<const ColumnNullable&>(*output).get_nested_column());
+    EXPECT_EQ(variants.get_value_ref(0).get_timestamp_ntz_nanos(), -1);
+    EXPECT_EQ(variants.get_value_ref(1).get_int(), 7);
+
+    // A scalar typed_value must not also carry residual bytes: that row would be ambiguous.
+    MutableColumns both;
+    both.push_back(nullable_strings({metadata}, {0}));
+    both.push_back(nullable_strings({{int_seven.data(), int_seven.size()}}, {0}));
+    both.push_back(nullable_fixed<ColumnTimeStampNs, TimeStampNsValue>({TimeStampNsValue(5)}, {0}));
+    const std::string error = materialization_error(schema, root_wrapper(std::move(both), {0}));
+    EXPECT_NE(error.find("cannot have residual value bytes"), std::string::npos) << error;
+}
+
+TEST(VariantColumnReaderTest, MaterializesShreddedTimestampNsArrayElements) {
+    const std::array<char, 1> ignored {0};
+    const StringRef metadata(VARIANT_EMPTY_METADATA.data(), VARIANT_EMPTY_METADATA.size());
+    auto schema = shredded_array_schema();
+    schema.children.back()->children[0]->children[0]->type =
+            make_nullable(std::make_shared<DataTypeTimeStampNs>());
+
+    auto nanos = ColumnTimeStampNs::create();
+    nanos->insert_value(TimeStampNsValue(-1'500'000'001LL));
+    nanos->insert_value(TimeStampNsValue(1'234'567'891'234'567'891LL));
+    MutableColumns wrapper_fields;
+    wrapper_fields.push_back(ColumnNullable::create(std::move(nanos), ColumnUInt8::create(2, 0)));
+    auto elements = ColumnNullable::create(ColumnStruct::create(std::move(wrapper_fields)),
+                                           ColumnUInt8::create(2, 0));
+    auto offsets = ColumnArray::ColumnOffsets::create();
+    offsets->insert_value(2);
+    auto array = ColumnArray::create(std::move(elements), std::move(offsets));
+
+    MutableColumns root_fields;
+    root_fields.push_back(nullable_strings({metadata}, {0}));
+    root_fields.push_back(nullable_strings({{ignored.data(), 0}}, {1}));
+    root_fields.push_back(ColumnNullable::create(std::move(array), ColumnUInt8::create(1, 0)));
+    auto output = make_nullable(std::make_shared<DataTypeVariantV2>())->create_column();
+    const Status status =
+            materialize_variant_rows(schema, root_wrapper(std::move(root_fields), {0}), output);
+    ASSERT_TRUE(status.ok()) << status;
+    const auto& variants = assert_cast<const ColumnVariantV2&>(
+            assert_cast<const ColumnNullable&>(*output).get_nested_column());
+    const VariantRef value = variants.get_value_ref(0);
+    ASSERT_EQ(value.num_elements(), 2);
+    EXPECT_EQ(value.array_at(0).get_timestamp_ntz_nanos(), -1'500'000'001LL);
+    EXPECT_EQ(value.array_at(1).get_timestamp_ntz_nanos(), 1'234'567'891'234'567'891LL);
+}
+
+TEST(VariantColumnReaderTest, MaterializesShreddedTimestampNsObjectField) {
+    const std::array<char, 1> ignored {0};
+    const StringRef metadata(VARIANT_EMPTY_METADATA.data(), VARIANT_EMPTY_METADATA.size());
+    auto schema = shredded_object_schema();
+    schema.children.back()->children[0]->children[0]->type =
+            make_nullable(std::make_shared<DataTypeTimeStampNs>());
+
+    MutableColumns wrapper_fields;
+    wrapper_fields.push_back(nullable_fixed<ColumnTimeStampNs, TimeStampNsValue>(
+            {TimeStampNsValue(-1'500'000'001LL)}, {0}));
+    MutableColumns object_fields;
+    object_fields.push_back(ColumnNullable::create(ColumnStruct::create(std::move(wrapper_fields)),
+                                                   ColumnUInt8::create(1, 0)));
+    MutableColumns root_fields;
+    root_fields.push_back(nullable_strings({metadata}, {0}));
+    root_fields.push_back(nullable_strings({{ignored.data(), 0}}, {1}));
+    root_fields.push_back(ColumnNullable::create(ColumnStruct::create(std::move(object_fields)),
+                                                 ColumnUInt8::create(1, 0)));
+    auto output = make_nullable(std::make_shared<DataTypeVariantV2>())->create_column();
+    const Status status =
+            materialize_variant_rows(schema, root_wrapper(std::move(root_fields), {0}), output);
+    ASSERT_TRUE(status.ok()) << status;
+    const auto& variants = assert_cast<const ColumnVariantV2&>(
+            assert_cast<const ColumnNullable&>(*output).get_nested_column());
+    VariantRef field;
+    ASSERT_TRUE(variants.get_value_ref(0).object_find(StringRef("a"), &field));
+    EXPECT_EQ(field.get_timestamp_ntz_nanos(), -1'500'000'001LL);
+    EXPECT_EQ(field.primitive_id(), VariantPrimitiveId::TIMESTAMP_NTZ_NANOS);
 }
 
 TEST(VariantColumnReaderTest, RejectsInvalidShreddedUuidWidth) {
@@ -2250,6 +2377,60 @@ TEST(VariantColumnReaderTest, PreservesPrimitiveWidthsAcrossProjectedFiles) {
             assert_cast<const ColumnNullable&>(*extracted).get_nested_column());
     EXPECT_EQ(values.get_value_ref(0).primitive_id(), VariantPrimitiveId::INT64);
     EXPECT_EQ(values.get_value_ref(1).primitive_id(), VariantPrimitiveId::INT32);
+}
+
+TEST(VariantColumnReaderTest, ProjectedShreddedTimestampNsLeafKeepsNanosecondPrecision) {
+    // A projected object field reaches the direct typed-leaf path rather than full reconstruction.
+    // TIMESTAMP_NS is a temporal leaf, so it is normalized to a typed Variant column there; the
+    // nanosecond remainder (-1'500'000'001 ns is -1.500000001 s) must survive that hand-over.
+    auto schema = shredded_object_schema();
+    schema.children[2]->children[0]->children[0]->type =
+            make_nullable(std::make_shared<DataTypeTimeStampNs>());
+    schema.local_id = 0;
+    schema.children[2]->local_id = 2;
+    schema.children[2]->children[0]->local_id = 0;
+    schema.children[2]->children[0]->children[0]->local_id = 0;
+
+    auto projection = format::LocalColumnIndex::partial_local(0);
+    projection.children.push_back(format::LocalColumnIndex::partial_local(2));
+    projection.children.back().children.push_back(format::LocalColumnIndex::partial_local(0));
+    projection.children.back().children.back().children.push_back(
+            format::LocalColumnIndex::local(0));
+    VariantMaterializationNode plan;
+    plan.schema = &schema;
+    plan.contains_variant = true;
+    plan.variant_projection = std::move(projection);
+    plan.variant_state_schema = create_variant_state_schema(schema, &*plan.variant_projection);
+
+    MutableColumns wrapper_fields;
+    wrapper_fields.push_back(nullable_fixed<ColumnTimeStampNs, TimeStampNsValue>(
+            {TimeStampNsValue(-1'500'000'001LL), TimeStampNsValue(1'234'567'891'234'567'891LL)},
+            {0, 0}));
+    MutableColumns object_fields;
+    object_fields.push_back(ColumnNullable::create(ColumnStruct::create(std::move(wrapper_fields)),
+                                                   ColumnUInt8::create(2, 0)));
+    MutableColumns root_fields;
+    root_fields.push_back(ColumnNullable::create(ColumnStruct::create(std::move(object_fields)),
+                                                 ColumnUInt8::create(2, 0)));
+    auto physical = root_wrapper(std::move(root_fields), {0, 0});
+
+    auto rows = make_nullable(std::make_shared<DataTypeVariantV2>())->create_column();
+    ASSERT_TRUE(materialize_variant_columns(plan, std::move(physical), rows).ok());
+
+    const auto& nullable = assert_cast<const ColumnNullable&>(*rows);
+    const auto& variants = assert_cast<const ColumnVariantV2&>(nullable.get_nested_column());
+    const std::array path_segments {VariantElementV2PathSegment::object_key(StringRef("a"))};
+    std::unique_ptr<ResolvedVariantElementV2Path> path;
+    ASSERT_TRUE(resolve_variant_element_v2_path(path_segments, &path).ok());
+    ColumnPtr extracted;
+    ASSERT_TRUE(
+            extract_variant_element_v2(variants, *path, nullable.get_null_map_data(), &extracted)
+                    .ok());
+    const auto& values = assert_cast<const ColumnVariantV2&>(
+            assert_cast<const ColumnNullable&>(*extracted).get_nested_column());
+    EXPECT_EQ(values.get_value_ref(0).primitive_id(), VariantPrimitiveId::TIMESTAMP_NTZ_NANOS);
+    EXPECT_EQ(values.get_value_ref(0).get_timestamp_ntz_nanos(), -1'500'000'001LL);
+    EXPECT_EQ(values.get_value_ref(1).get_timestamp_ntz_nanos(), 1'234'567'891'234'567'891LL);
 }
 
 TEST(VariantColumnReaderTest, PreservesNarrowDecimalWidthsAcrossProjectedSerialization) {

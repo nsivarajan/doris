@@ -1000,25 +1000,94 @@ TEST(ParquetSchemaTest, NativeVariantAcceptsOmittedShreddedWrapperChildren) {
     ASSERT_TRUE(descriptor.parse_from_thrift(shredded_array_variant_schema(false, true)).ok());
 }
 
-TEST(ParquetSchemaTest, NativeVariantRejectsNanosBeforeProjectionChoice) {
-    auto schema = unshredded_variant_schema();
-    schema[1].__set_num_children(3);
-    schema[3].__set_repetition_type(tparquet::FieldRepetitionType::OPTIONAL);
-    tparquet::SchemaElement typed_value;
-    typed_value.__set_name("typed_value");
-    typed_value.__set_type(tparquet::Type::INT64);
-    typed_value.__set_repetition_type(tparquet::FieldRepetitionType::OPTIONAL);
-    typed_value.__set_logicalType(tparquet::LogicalType());
-    typed_value.logicalType.__set_TIMESTAMP(tparquet::TimestampType());
-    typed_value.logicalType.TIMESTAMP.__set_isAdjustedToUTC(false);
-    typed_value.logicalType.TIMESTAMP.__set_unit(tparquet::TimeUnit());
-    typed_value.logicalType.TIMESTAMP.unit.__set_NANOS(tparquet::NanoSeconds());
-    schema.push_back(std::move(typed_value));
+namespace {
 
+tparquet::SchemaElement nanos_timestamp_leaf(bool adjusted_to_utc) {
+    tparquet::SchemaElement leaf;
+    leaf.__set_name("typed_value");
+    leaf.__set_type(tparquet::Type::INT64);
+    leaf.__set_repetition_type(tparquet::FieldRepetitionType::OPTIONAL);
+    leaf.__set_logicalType(tparquet::LogicalType());
+    leaf.logicalType.__set_TIMESTAMP(tparquet::TimestampType());
+    leaf.logicalType.TIMESTAMP.__set_isAdjustedToUTC(adjusted_to_utc);
+    leaf.logicalType.TIMESTAMP.__set_unit(tparquet::TimeUnit());
+    leaf.logicalType.TIMESTAMP.unit.__set_NANOS(tparquet::NanoSeconds());
+    return leaf;
+}
+
+// Where the TIMESTAMP(NANOS) typed_value leaf sits inside the Variant's shredding layout. The
+// validator is one recursive function, so every position must reach the same decision.
+enum class NanosLeafPosition { ROOT, ARRAY_ELEMENT, OBJECT_FIELD };
+
+std::vector<tparquet::SchemaElement> variant_schema_with_nanos_leaf(NanosLeafPosition position,
+                                                                    bool adjusted_to_utc) {
+    auto leaf = nanos_timestamp_leaf(adjusted_to_utc);
+    switch (position) {
+    case NanosLeafPosition::ROOT:
+        return shredded_primitive_variant_schema(std::move(leaf));
+    case NanosLeafPosition::ARRAY_ELEMENT: {
+        // The helper's last element is the INT32 element typed_value; replace it with the leaf.
+        auto schema = shredded_array_variant_schema(true, true);
+        schema.back() = std::move(leaf);
+        return schema;
+    }
+    case NanosLeafPosition::OBJECT_FIELD: {
+        // The helper's last element is the INT32 field typed_value; replace it with the leaf.
+        auto schema = shredded_object_variant_schema();
+        schema.back() = std::move(leaf);
+        return schema;
+    }
+    }
+    return {};
+}
+
+} // namespace
+
+TEST(ParquetSchemaTest, NativeVariantAcceptsUnzonedNanosAtEveryPosition) {
+    for (const auto position : {NanosLeafPosition::ROOT, NanosLeafPosition::ARRAY_ELEMENT,
+                                NanosLeafPosition::OBJECT_FIELD}) {
+        SCOPED_TRACE(testing::Message() << "position=" << static_cast<int>(position));
+        NativeFieldDescriptor descriptor;
+        const auto status =
+                descriptor.parse_from_thrift(variant_schema_with_nanos_leaf(position, false));
+        ASSERT_TRUE(status.ok()) << status;
+    }
+}
+
+TEST(ParquetSchemaTest, NativeVariantUnzonedNanosLeafResolvesToTimestampNs) {
+    // A reader test that hand-builds DataTypeTimeStampNs cannot notice the resolver regressing to
+    // DATETIMEV2 (which would silently drop the nanosecond remainder), so pin the resolved type.
+    // Parsing a Variant group forces enable_mapping_timestamp_tz on (it is what keeps zoned
+    // microsecond leaves as TIMESTAMPTZ), so this also proves that mapping leaves an unzoned
+    // nanosecond leaf alone.
     NativeFieldDescriptor descriptor;
-    const auto status = descriptor.parse_from_thrift(schema);
-    EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
-    EXPECT_NE(status.to_string().find("TIMESTAMP(NANOS)"), std::string::npos);
+    ASSERT_TRUE(descriptor
+                        .parse_from_thrift(
+                                variant_schema_with_nanos_leaf(NanosLeafPosition::ROOT, false))
+                        .ok());
+    const auto& native_leaf = descriptor.get_column(0)->children[2];
+    EXPECT_EQ(remove_nullable(native_leaf.data_type)->get_primitive_type(), TYPE_TIMESTAMP_NS);
+
+    std::vector<std::unique_ptr<ParquetColumnSchema>> fields;
+    ASSERT_TRUE(build_parquet_column_schema(descriptor, &fields).ok());
+    const auto& leaf = *fields[0]->children[2];
+    EXPECT_EQ(remove_nullable(leaf.type)->get_primitive_type(), TYPE_TIMESTAMP_NS);
+    EXPECT_EQ(leaf.type_descriptor.time_unit, ParquetTimeUnit::NANOS);
+}
+
+TEST(ParquetSchemaTest, NativeVariantRejectsZonedNanosAtEveryPosition) {
+    // Doris has no zoned nanosecond column type, so a zoned leaf must fail when the schema is
+    // opened, wherever it is nested, rather than be truncated later.
+    for (const auto position : {NanosLeafPosition::ROOT, NanosLeafPosition::ARRAY_ELEMENT,
+                                NanosLeafPosition::OBJECT_FIELD}) {
+        SCOPED_TRACE(testing::Message() << "position=" << static_cast<int>(position));
+        NativeFieldDescriptor descriptor;
+        const auto status =
+                descriptor.parse_from_thrift(variant_schema_with_nanos_leaf(position, true));
+        EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
+        EXPECT_NE(status.to_string().find("TIMESTAMP(NANOS)"), std::string::npos);
+        EXPECT_NE(status.to_string().find("isAdjustedToUTC=true"), std::string::npos);
+    }
 }
 
 TEST(ParquetSchemaTest, NativeVariantRejectsUnsupportedTimeAnnotations) {

@@ -510,10 +510,19 @@ Status validate_variant_layout(const NativeFieldSchema& group_field,
                         "Parquet Variant TIME(MILLIS) is not supported; use TIME(MICROS)");
             }
             if (physical.__isset.logicalType && physical.logicalType.__isset.TIMESTAMP &&
-                physical.logicalType.TIMESTAMP.unit.__isset.NANOS) {
-                // Reject at schema open so full reconstruction and direct typed-leaf access have
-                // the same precision contract instead of diverging after projection planning.
-                return Status::NotSupported("Parquet Variant TIMESTAMP(NANOS) is not supported");
+                physical.logicalType.TIMESTAMP.unit.__isset.NANOS &&
+                physical.logicalType.TIMESTAMP.isAdjustedToUTC) {
+                // Only the zoned form is rejected. The unzoned form (isAdjustedToUTC=false) is
+                // accepted: get_doris_type() resolves it to TYPE_TIMESTAMP_NS, and
+                // with_variant_typed_scalar<TYPE_TIMESTAMP_NS>() encodes it as an NTZ nanosecond
+                // Variant scalar. Doris has no zoned nanosecond column type, and get_doris_type()
+                // would resolve a zoned leaf to a microsecond type, silently dropping the
+                // sub-microsecond digits. Reject at schema open so full reconstruction and direct
+                // typed-leaf access share one precision contract instead of diverging after
+                // projection planning.
+                return Status::NotSupported(
+                        "Parquet Variant TIMESTAMP(NANOS) with isAdjustedToUTC=true is not "
+                        "supported");
             }
             // Preserve precise diagnostics above, then enforce the complete Variant matrix before
             // generic Parquet inference can re-encode a value with another logical identity.
